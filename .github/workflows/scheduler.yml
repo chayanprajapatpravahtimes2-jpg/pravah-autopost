@@ -1,0 +1,87 @@
+name: Pravah Times Auto Post
+
+on:
+  schedule:
+    # हर 20 मिनट में जाँच; post तभी जब bot.py का slot बाकी हो
+    - cron: "3,23,43 7-23 * * *"
+      timezone: "Asia/Kolkata"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "क्या करना है"
+        type: choice
+        default: dry-run
+        options: [dry-run, post-now, check-feeds]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: autopost
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: समय हुआ है?
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          else
+            python bot.py --gate
+          fi
+
+      - name: Setup
+        if: steps.gate.outputs.due == 'true'
+        run: |
+          pip install "requests>=2.32" "playwright==1.*"
+          playwright install --with-deps chromium
+
+      - name: Run
+        if: steps.gate.outputs.due == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          case "$MODE" in
+            dry-run) python bot.py --dry-run ;;
+            post-now) python bot.py --force ;;
+            check-feeds) python feed.py ;;
+            *) python bot.py ;;
+          esac
+
+      - name: Card देखने के लिए save
+        if: always() && steps.gate.outputs.due == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: card
+          path: output/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: History save
+        if: always() && steps.gate.outputs.due == 'true'
+        run: |
+          [ -f state.json ] || exit 0
+          git config user.name "autopost-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git commit -m "post history"
+          git pull --rebase
+          git push
